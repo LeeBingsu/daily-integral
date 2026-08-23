@@ -176,6 +176,7 @@
   <div class="pad-tools">
     <button class="tool on" id="padPen" aria-pressed="true">&#9998; 펜</button>
     <button class="tool" id="padEraser" aria-pressed="false">&#9003; 지우개</button>
+    <button class="tool" id="padWipe" aria-pressed="false">&#10005; 획 지우기</button>
 
     <span class="tool-sep"></span>
     <span class="swatches" id="padColors"></span>
@@ -187,10 +188,15 @@
     <button class="tool" id="padUndo">&#8630; 되돌리기</button>
     <button class="tool" id="padClear">전체 지우기</button>
     <button class="tool pen-only on" id="padPenOnly" aria-pressed="true">펜만</button>
+    <button class="tool" id="padAddPage">&#43; 쪽</button>
+    <span class="pages" id="padPages"></span>
   </div>
 
+  <!-- 세로로 스크롤되는 종이. 안쪽 .pad-page 가 실제 종이 길이를 갖는다. -->
   <div class="pad-sheet" id="padSheet">
-    <canvas id="padCanvas"></canvas>
+    <div class="pad-page" id="padPage">
+      <canvas id="padCanvas"></canvas>
+    </div>
   </div>
 </div>
 

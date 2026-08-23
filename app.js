@@ -1142,9 +1142,16 @@
   var PAD_WIDTHS = [1.5, 2.6, 4.4];      // CSS 픽셀 기준 기본 굵기
   var PAD_ERASER = 7;                    // 지우개는 펜 굵기의 몇 배
 
+  var PAD_MAX_PAGES = 8;         // 이보다 길어지면 캔버스가 감당이 안 된다
+  var PAD_MAX_PIXELS = 12e6;     // 캔버스 뒷면 픽셀 수 상한 (약 48MB)
+
   var pad = {
     ctx: null,
-    w: 0, h: 0,                // 캔버스 CSS 크기
+    w: 0, h: 0,                // 캔버스 CSS 크기 (h 는 종이 전체 길이)
+    viewH: 0,                  // 화면에 보이는 높이 (한 쪽 길이)
+    pages: 1,                  // 종이 길이 = pages 쪽
+    pan: null,                 // 손가락으로 종이를 밀고 있는 중
+    fingers: 0,                // 지금 화면에 닿아 있는 손가락 수
     strokes: [],               // 지금 문제의 획 목록
     byProblem: {},             // 문제 id -> 획 목록 (세션 동안 유지)
     problemId: null,
@@ -1186,19 +1193,66 @@
 
   // --- 크기 맞추기 -------------------------------------------------
 
+  // 지금 필기가 아래로 어디까지 내려와 있는지 (CSS 픽셀)
+  function padInkBottom() {
+    var W = pad.w, bottom = 0;
+    var all = pad.cur ? pad.strokes.concat([pad.cur]) : pad.strokes;
+    all.forEach(function (st) {
+      st.p.forEach(function (q) { if (q[1] * W > bottom) bottom = q[1] * W; });
+    });
+    return bottom;
+  }
+
   function padResize() {
-    var sheet = $('padSheet'), cv = $('padCanvas');
-    if (!sheet || !cv) return;
-    var r = sheet.getBoundingClientRect();
-    if (!r.width || !r.height) return;
+    var sheet = $('padSheet'), page = $('padPage'), cv = $('padCanvas');
+    if (!sheet || !page || !cv) return;
+    var vw = sheet.clientWidth, vh = sheet.clientHeight;
+    if (!vw || !vh) return;
+
+    pad.w = vw;
+    pad.viewH = vh;
+
+    // 화면이 줄어들어 이미 그린 것이 종이 밖으로 밀려나지 않게 한다
+    var need = Math.ceil((padInkBottom() + vh * 0.2) / vh);
+    pad.pages = Math.min(PAD_MAX_PAGES, Math.max(1, pad.pages, need));
+    pad.h = vh * pad.pages;
+    page.style.height = pad.h + 'px';
+
+    // 종이가 길어질수록 해상도를 낮춰 메모리를 묶어 둔다
     var dpr = Math.min(window.devicePixelRatio || 1, 3);
-    pad.w = r.width;
-    pad.h = r.height;
-    cv.width = Math.round(r.width * dpr);
-    cv.height = Math.round(r.height * dpr);
+    dpr = Math.max(1, Math.min(dpr, Math.sqrt(PAD_MAX_PIXELS / (pad.w * pad.h))));
+
+    cv.width = Math.round(pad.w * dpr);
+    cv.height = Math.round(pad.h * dpr);
     pad.ctx = cv.getContext('2d');
     pad.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    padRenderPages();
     padRedraw();
+  }
+
+  function padRenderPages() {
+    var el = $('padPages');
+    if (el) el.textContent = pad.pages + '쪽';
+  }
+
+  // 글씨가 종이 끝에 닿으면 한 쪽을 덧댄다
+  function padGrowIfNeeded() {
+    if (pad.pages >= PAD_MAX_PAGES) return false;
+    if (padInkBottom() < pad.h - pad.viewH * 0.25) return false;
+    pad.pages++;
+    padResize();
+    return true;
+  }
+
+  function padAddPage() {
+    if (pad.pages >= PAD_MAX_PAGES) {
+      showToast('종이는 ' + PAD_MAX_PAGES + '쪽까지입니다.');
+      return;
+    }
+    pad.pages++;
+    padResize();
+    // 새로 생긴 자리로 내려 보여 준다
+    $('padSheet').scrollTop = pad.h - pad.viewH;
   }
 
   // --- 그리기 ------------------------------------------------------
@@ -1269,14 +1323,38 @@
     var now = Date.now();
     if (now - pad.lastNag > 2000) {
       pad.lastNag = now;
-      showToast(e.pointerType === 'touch'
-        ? '손가락으로는 그려지지 않습니다. 펜을 쓰거나 위의 “펜만”을 끄세요.'
-        : '“펜만” 이 켜져 있습니다. 끄면 마우스로도 그릴 수 있습니다.');
+      showToast('“펜만” 이 켜져 있습니다. 끄면 마우스로도 그릴 수 있습니다.');
     }
     return false;
   }
 
+  // 손가락으로 종이를 위아래로 민다
+  function padStartPan(e) {
+    pad.pan = { id: e.pointerId, y: e.clientY, top: $('padSheet').scrollTop };
+    try { $('padCanvas').setPointerCapture(e.pointerId); } catch (err) { /* 무시 */ }
+  }
+
+  function padCancelStroke() {
+    if (!pad.cur) return;
+    pad.cur = null;
+    padRedraw();
+  }
+
   function padDown(e) {
+    /*
+     * 손가락은 그리지 않고 종이를 민다.
+     *   '펜만' 이 켜져 있으면 한 손가락으로 바로 밀고,
+     *   꺼져 있으면 한 손가락은 그리므로 두 번째 손가락이 닿을 때 밀기로 넘어간다.
+     */
+    if (e.pointerType === 'touch') {
+      pad.fingers++;
+      if (pad.penOnly || pad.fingers > 1) {
+        padCancelStroke();
+        e.preventDefault();
+        padStartPan(e);
+        return;
+      }
+    }
     if (!padAccepts(e)) return;
     e.preventDefault();
     // S펜 버튼을 누른 채 그으면 그 획만 지우개가 된다
@@ -1288,6 +1366,11 @@
   }
 
   function padMove(e) {
+    if (pad.pan && e.pointerId === pad.pan.id) {
+      e.preventDefault();
+      $('padSheet').scrollTop = pad.pan.top - (e.clientY - pad.pan.y);
+      return;
+    }
     if (!pad.cur) return;
     e.preventDefault();
     var from = pad.cur.p.length;
@@ -1303,11 +1386,16 @@
   }
 
   function padUp(e) {
-    if (!pad.cur) return;
+    if (e && e.pointerType === 'touch') pad.fingers = Math.max(0, pad.fingers - 1);
     if (e) { try { $('padCanvas').releasePointerCapture(e.pointerId); } catch (err) { /* 무시 */ } }
+
+    if (pad.pan && e && e.pointerId === pad.pan.id) { pad.pan = null; return; }
+    if (!pad.cur) return;
+
     pad.strokes.push(pad.cur);
     pad.cur = null;
     pad.cleared = null;
+    padGrowIfNeeded();
     padSaveLater();
   }
 
@@ -1381,7 +1469,7 @@
     } else {
       return;
     }
-    padRedraw();
+    padResize();
     padSaveLater();
   }
 
@@ -1390,7 +1478,9 @@
     pad.cleared = pad.strokes;
     pad.strokes = [];
     pad.byProblem[pad.problemId] = pad.strokes;
-    padRedraw();
+    pad.pages = 1;
+    $('padSheet').scrollTop = 0;
+    padResize();
     padSaveLater();
     showToast('다 지웠습니다. 되돌리기로 되살릴 수 있습니다.');
   }
@@ -1431,6 +1521,7 @@
     if (!pad.byProblem[id]) pad.byProblem[id] = [];
     pad.strokes = pad.byProblem[id];
     pad.cleared = null;
+    pad.pages = 1;                 // 필기 길이에 맞춰 padResize 가 다시 늘린다
   }
 
   function padOpen() {
@@ -1448,6 +1539,7 @@
     $('answerInput').blur();
     padRenderTools();
     padSetMode(pad.mode);
+    $('padSheet').scrollTop = 0;
     // 레이아웃이 잡힌 다음에 크기를 재야 캔버스가 0 이 되지 않는다
     requestAnimationFrame(padResize);
   }
@@ -1471,14 +1563,15 @@
     $('padEraser').onclick = function () { padSetMode('eraser'); };
     $('padUndo').onclick = padUndo;
     $('padClear').onclick = padClear;
+    $('padAddPage').onclick = padAddPage;
     $('padPenOnly').onclick = function () {
       pad.penOnly = !pad.penOnly;
       store.pad.penOnly = pad.penOnly;
       save();
       padRenderTools();
       showToast(pad.penOnly
-        ? '펜으로만 그려집니다. 손을 얹어도 선이 그어지지 않습니다.'
-        : '손가락·마우스로도 그릴 수 있습니다.');
+        ? '펜으로만 그려집니다. 손가락으로는 종이를 위아래로 밉니다.'
+        : '손가락·마우스로도 그립니다. 종이는 두 손가락으로 밉니다.');
     };
 
     var cv = $('padCanvas');

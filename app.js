@@ -1155,7 +1155,8 @@
     strokes: [],               // 지금 문제의 획 목록
     byProblem: {},             // 문제 id -> 획 목록 (세션 동안 유지)
     problemId: null,
-    cleared: null,             // '전체 지우기' 직전 상태 (되돌리기용)
+    undo: [],                  // 되돌리기 스택 (아래 padPush 참고)
+    wipe: null,                // 획 지우개로 문지르는 중
     cur: null,                 // 그리는 중인 획
     mode: 'pen',
     color: 0,
@@ -1335,6 +1336,15 @@
   }
 
   function padCancelStroke() {
+    if (pad.wipe) {
+      // 손가락이 끼어들었으면 문지르던 것은 그 자리에서 마무리한다
+      if (pad.wipe.items.length) {
+        pad.wipe.items.sort(function (a, b) { return a.i - b.i; });
+        padPush({ t: 'del', items: pad.wipe.items });
+        padSaveLater();
+      }
+      pad.wipe = null;
+    }
     if (!pad.cur) return;
     pad.cur = null;
     padRedraw();
@@ -1357,6 +1367,15 @@
     }
     if (!padAccepts(e)) return;
     e.preventDefault();
+
+    // 획 지우개는 획을 긋지 않고, 문지른 자리의 획을 걷어낸다
+    if (pad.mode === 'wipe') {
+      pad.wipe = { items: [] };
+      try { $('padCanvas').setPointerCapture(e.pointerId); } catch (err) { /* 무시 */ }
+      padWipeAt(e);
+      return;
+    }
+
     // S펜 버튼을 누른 채 그으면 그 획만 지우개가 된다
     var erasing = pad.mode === 'eraser' || (e.buttons & 32) === 32 || e.button === 5;
     pad.cur = { c: pad.color, w: pad.width, e: erasing, p: [padPoint(e)] };
@@ -1371,6 +1390,7 @@
       $('padSheet').scrollTop = pad.pan.top - (e.clientY - pad.pan.y);
       return;
     }
+    if (pad.wipe) { e.preventDefault(); padWipeAt(e); return; }
     if (!pad.cur) return;
     e.preventDefault();
     var from = pad.cur.p.length;
@@ -1390,11 +1410,23 @@
     if (e) { try { $('padCanvas').releasePointerCapture(e.pointerId); } catch (err) { /* 무시 */ } }
 
     if (pad.pan && e && e.pointerId === pad.pan.id) { pad.pan = null; return; }
+
+    if (pad.wipe) {
+      // 한 번 문지른 것은 한 번에 되돌린다. 자리 번호 순으로 적어 둬야 도로 꽂을 수 있다.
+      if (pad.wipe.items.length) {
+        pad.wipe.items.sort(function (a, b) { return a.i - b.i; });
+        padPush({ t: 'del', items: pad.wipe.items });
+        padSaveLater();
+      }
+      pad.wipe = null;
+      return;
+    }
+
     if (!pad.cur) return;
 
     pad.strokes.push(pad.cur);
+    padPush({ t: 'add', s: pad.cur });
     pad.cur = null;
-    pad.cleared = null;
     padGrowIfNeeded();
     padSaveLater();
   }
@@ -1403,10 +1435,12 @@
 
   function padSetMode(m) {
     pad.mode = m;
-    $('padPen').classList.toggle('on', m === 'pen');
-    $('padPen').setAttribute('aria-pressed', String(m === 'pen'));
-    $('padEraser').classList.toggle('on', m === 'eraser');
-    $('padEraser').setAttribute('aria-pressed', String(m === 'eraser'));
+    [['padPen', 'pen'], ['padEraser', 'eraser'], ['padWipe', 'wipe']].forEach(function (b) {
+      var el = $(b[0]);
+      el.classList.toggle('on', m === b[1]);
+      el.setAttribute('aria-pressed', String(m === b[1]));
+    });
+    $('padCanvas').style.cursor = (m === 'pen') ? 'crosshair' : 'cell';
   }
 
   function padRenderTools() {
@@ -1459,15 +1493,41 @@
       : '손가락·마우스로도 그려집니다.';
   }
 
+  /*
+   * 되돌리기.
+   *
+   *   획을 하나 얹는 것 말고 '가운데 것 몇 개를 뽑아내는' 일(획 지우개)이
+   *   생겨서, 마지막 것을 떼는 방식으로는 되돌릴 수 없게 됐다. 그래서 한 일을
+   *   그대로 적어 두고 거꾸로 되짚는다.
+   *     add   : 획 하나를 얹었다        -> 그 획을 뺀다
+   *     del   : 획 몇 개를 뽑아냈다     -> 뽑은 자리에 도로 꽂는다
+   *     clear : 전부 지웠다             -> 통째로 되돌린다
+   *
+   *   pad.strokes 는 pad.byProblem 이 붙들고 있는 배열이라, 새로 만들지 말고
+   *   반드시 제자리에서 고쳐야 문제별 필기가 끊기지 않는다.
+   */
+  var PAD_UNDO_MAX = 60;
+
+  function padPush(op) {
+    pad.undo.push(op);
+    if (pad.undo.length > PAD_UNDO_MAX) pad.undo.shift();
+  }
+
   function padUndo() {
-    if (pad.strokes.length) {
-      pad.strokes.pop();
-    } else if (pad.cleared) {
-      pad.strokes = pad.cleared;
-      pad.cleared = null;
+    var op = pad.undo.pop();
+    if (!op) return;
+
+    if (op.t === 'add') {
+      var i = pad.strokes.indexOf(op.s);
+      if (i >= 0) pad.strokes.splice(i, 1);
+    } else if (op.t === 'del') {
+      // 뽑아낸 역순으로 꽂아야 자리 번호가 맞는다
+      for (var k = op.items.length - 1; k >= 0; k--) {
+        pad.strokes.splice(op.items[k].i, 0, op.items[k].s);
+      }
+    } else if (op.t === 'clear') {
+      op.s.forEach(function (st) { pad.strokes.push(st); });
       showToast('전체 지우기를 되돌렸습니다.');
-    } else {
-      return;
     }
     padResize();
     padSaveLater();
@@ -1475,14 +1535,56 @@
 
   function padClear() {
     if (!pad.strokes.length) return;
-    pad.cleared = pad.strokes;
-    pad.strokes = [];
-    pad.byProblem[pad.problemId] = pad.strokes;
+    padPush({ t: 'clear', s: pad.strokes.slice() });
+    pad.strokes.length = 0;
     pad.pages = 1;
     $('padSheet').scrollTop = 0;
     padResize();
     padSaveLater();
     showToast('다 지웠습니다. 되돌리기로 되살릴 수 있습니다.');
+  }
+
+  // --- 획 지우개 ---------------------------------------------------
+
+  // 점 (px,py) 에서 선분 (ax,ay)-(bx,by) 까지 거리의 제곱
+  function padSegDist2(ax, ay, bx, by, px, py) {
+    var vx = bx - ax, vy = by - ay;
+    var len2 = vx * vx + vy * vy;
+    var t = len2 ? ((px - ax) * vx + (py - ay) * vy) / len2 : 0;
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    var dx = px - (ax + t * vx), dy = py - (ay + t * vy);
+    return dx * dx + dy * dy;
+  }
+
+  function padStrokeHit(st, x, y, tol) {
+    var W = pad.w, p = st.p;
+    var w = (PAD_WIDTHS[st.w] || PAD_WIDTHS[1]) * (st.e ? PAD_ERASER : 1);
+    var r = tol + w / 2, r2 = r * r;
+    if (p.length === 1) {
+      var dx = p[0][0] * W - x, dy = p[0][1] * W - y;
+      return dx * dx + dy * dy <= r2;
+    }
+    for (var i = 1; i < p.length; i++) {
+      if (padSegDist2(p[i - 1][0] * W, p[i - 1][1] * W,
+                      p[i][0] * W, p[i][1] * W, x, y) <= r2) return true;
+    }
+    return false;
+  }
+
+  // 문지른 자리에 걸린 획을 통째로 걷어낸다
+  function padWipeAt(e) {
+    var r = $('padCanvas').getBoundingClientRect();
+    var x = e.clientX - r.left, y = e.clientY - r.top;
+    var tol = 7;
+    var removed = false;
+
+    for (var i = pad.strokes.length - 1; i >= 0; i--) {
+      if (!padStrokeHit(pad.strokes[i], x, y, tol)) continue;
+      pad.wipe.items.push({ i: i, s: pad.strokes[i] });
+      pad.strokes.splice(i, 1);
+      removed = true;
+    }
+    if (removed) padRedraw();
   }
 
   // --- 저장 --------------------------------------------------------
@@ -1520,7 +1622,7 @@
     if (!id) { pad.strokes = []; return; }
     if (!pad.byProblem[id]) pad.byProblem[id] = [];
     pad.strokes = pad.byProblem[id];
-    pad.cleared = null;
+    pad.undo = [];
     pad.pages = 1;                 // 필기 길이에 맞춰 padResize 가 다시 늘린다
   }
 
@@ -1561,6 +1663,7 @@
     $('padClose').onclick = padClose;
     $('padPen').onclick = function () { padSetMode('pen'); };
     $('padEraser').onclick = function () { padSetMode('eraser'); };
+    $('padWipe').onclick = function () { padSetMode('wipe'); };
     $('padUndo').onclick = padUndo;
     $('padClear').onclick = padClear;
     $('padAddPage').onclick = padAddPage;

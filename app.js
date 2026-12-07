@@ -5,6 +5,11 @@
   var STORE_KEY = 'dailyIntegral.local.v1';
   var $ = function (id) { return document.getElementById(id); };
 
+  // 안드로이드 앱(APK)은 내가 직접 깔아서 쓰는 것이라 연습 하루 제한이 없다.
+  var IS_APP = location.hostname === 'appassets.androidplatform.net';
+
+  function isUnlimited() { return IS_APP; }
+
   // 터치 기기(휴대폰·태블릿)에서는 입력칸에 자동 포커스를 주지 않는다.
   // 포커스를 주면 문제를 열자마자 화면 절반을 가리며 키보드가 올라온다.
   function isTouch() {
@@ -21,9 +26,9 @@
       lastSolvedDay: null,
       days: {},                       // '2026-08-18': { easy: {solved, attempts, hints, revealed} }
       // open: 꺼내 두고 아직 끝내지 않은 연습 문제 (난이도 -> 문제 id)
-      practice: { solved: 0, attempts: 0, open: {} },
+      practice: { solved: 0, attempts: 0, day: null, used: {}, open: {} },
       // penOnly 가 null 이면 '자동' — 터치가 되는 기기에서만 켠다
-      pad: { penOnly: null, color: 0, width: 1 },
+      pad: { penOnly: null, color: 0, width: 1 }
     };
   }
 
@@ -115,6 +120,32 @@
     return p;
   }
 
+  // ------------------------------------------------------------- 연습 모드 하루 몫
+
+  // 무한 연습이 정말 무한해지지 않도록 난이도별로 하루 배당을 둔다.
+  // Infinity 는 저장하지 않고 상수로만 쓰므로 JSON 직렬화에 걸리지 않는다.
+  var PRACTICE_QUOTA = { easy: Infinity, medium: 10, hard: 7, monster: 2 };
+
+  // 날짜가 바뀌면 사용량을 턴다
+  function rollPracticeDay() {
+    if (store.practice.day === TODAY_KEY) return;
+    store.practice.day = TODAY_KEY;
+    store.practice.used = {};
+    save();
+  }
+
+  function practiceUsed(level) {
+    rollPracticeDay();
+    return store.practice.used[level] || 0;
+  }
+
+  function practiceLeft(level) {
+    if (isUnlimited()) return Infinity;
+    var q = PRACTICE_QUOTA[level];
+    if (q === Infinity) return Infinity;
+    return Math.max(0, q - practiceUsed(level));
+  }
+
   // 문제 id 로 찾아보기 (연습하다 만 문제를 다시 꺼낼 때 쓴다)
   var problemById = null;
 
@@ -127,25 +158,172 @@
     return problemById[id] || null;
   }
 
+  function consumePractice(level) {
+    if (isUnlimited() || PRACTICE_QUOTA[level] === Infinity) return;
+    store.practice.used[level] = practiceUsed(level) + 1;
+    save();
+  }
+
   /*
-   * 연습 문제 한 개를 꺼낸다. 횟수 제한은 없다.
+   * 연습 문제 한 개를 꺼낸다. 몫이 없으면 자물쇠 화면을 띄운다.
    *
    *   한 번 꺼낸 문제는 끝낼 때까지 난이도별로 들고 있는다. 난이도를 바꿨다
-   *   돌아오거나 첫 화면에 다녀와도 풀던 문제가 그대로 있다.
-   *   fresh 를 주면(다음 문제 버튼) 새로 꺼낸다.
+   *   돌아오거나 첫 화면에 다녀와도 풀던 문제가 그대로 있고, 하루 몫도 그대로다.
+   *   몫은 '새 문제를 꺼낼 때'만 깎인다 — fresh 를 주면(다음 문제 버튼) 새로 꺼낸다.
    */
   function startPractice(level, avoidId, fresh) {
     session.mode = 'practice';
     session.level = level;
 
-    var open = !fresh && findProblem(store.practice.open[level]);
-    var p = open || randomProblem(level, avoidId);
-    if (!open) {
-      store.practice.open[level] = p.id;
-      save();
+    if (!fresh) {
+      var open = findProblem(store.practice.open[level]);
+      if (open) {
+        showLock(null);
+        loadProblem(open);
+        renderQuota();
+        renderLevels();
+        return true;
+      }
     }
+
+    if (practiceLeft(level) <= 0) {
+      showLock(level);
+      renderLevels();
+      renderQuota();
+      return false;
+    }
+
+    consumePractice(level);
+    var p = randomProblem(level, avoidId);
+    store.practice.open[level] = p.id;
+    save();
+    showLock(null);
     loadProblem(p);
+    renderQuota();
     renderLevels();
+    return true;
+  }
+
+  function showLock(level) {
+    var locked = !!level;
+    $('lockCard').classList.toggle('hidden', !locked);
+    $('playCard').classList.toggle('hidden', locked);
+    $('rulesCard').classList.toggle('hidden', locked);
+    if (!locked) return;
+    buildGrass();
+    var q = PRACTICE_QUOTA[level];
+    $('lockMsg').innerHTML = '<b>' + PROBLEMS.labels[level] + '</b> 연습은 하루 ' + q +
+      '문제까지입니다. 오늘 몫을 다 썼어요.';
+    $('lockSub').textContent = '자정에 다시 채워집니다. 다른 난이도를 고르거나, ' +
+      '오늘의 문제를 풀어 보세요.';
+  }
+
+  // ------------------------------------------------------------- Touch Grass
+
+  // 잔디밭은 SVG 로 직접 그린다. 직접 찍었거나 사용 허락을 받은 사진이 있으면
+  // 파일을 넣고 아래 경로만 채우면 그 사진이 대신 깔린다. 비워 두면 SVG 를 쓴다.
+  var GRASS_PHOTO = '';
+
+  var grassDrawn = false;
+
+  function buildGrass() {
+    if (grassDrawn) return;
+    grassDrawn = true;
+
+    if (GRASS_PHOTO) {
+      var art = $('grassArt');
+      var img = document.createElement('img');
+      img.className = 'grass-photo';
+      img.alt = '';
+      img.onerror = function () { img.remove(); };
+      img.src = GRASS_PHOTO;
+      art.insertBefore(img, art.firstChild);
+    }
+
+    var NS = 'http://www.w3.org/2000/svg';
+    var svg = $('grassSvg');
+    var W = 600, H = 260;
+
+    // 씨앗 고정 난수 — 볼 때마다 잔디가 달라지지 않게 한다
+    var seed = 20260819;
+    function rnd() {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed / 0x7fffffff;
+    }
+
+    var defs = document.createElementNS(NS, 'defs');
+    defs.innerHTML =
+      '<linearGradient id="grassSky" x1="0" y1="0" x2="0" y2="1">' +
+        '<stop offset="0" stop-color="#cfe89a"/><stop offset="1" stop-color="#5aa03a"/>' +
+      '</linearGradient>' +
+      '<radialGradient id="grassSun" cx="0.82" cy="0.12" r="0.75">' +
+        '<stop offset="0" stop-color="#fff8c8" stop-opacity=".85"/>' +
+        '<stop offset="1" stop-color="#fff8c8" stop-opacity="0"/>' +
+      '</radialGradient>';
+    svg.appendChild(defs);
+
+    var bg = document.createElementNS(NS, 'rect');
+    bg.setAttribute('width', W); bg.setAttribute('height', H);
+    bg.setAttribute('fill', 'url(#grassSky)');
+    svg.appendChild(bg);
+
+    // 아래쪽은 빽빽한 뗏장으로 깔아 밑동이 비지 않게 한다
+    var turf = document.createElementNS(NS, 'rect');
+    turf.setAttribute('y', H - 70); turf.setAttribute('width', W); turf.setAttribute('height', 70);
+    turf.setAttribute('fill', '#4b8a2e'); turf.setAttribute('opacity', '.55');
+    svg.appendChild(turf);
+
+    // 뒤에서 앞으로 네 겹 — 뒤는 흐리고 짧게, 앞은 진하고 길게
+    [[240, 40, 88, 1.7, .5], [230, 70, 130, 2.4, .72], [210, 105, 180, 3.2, .9],
+     [150, 150, 245, 4.4, 1]]
+      .forEach(function (layer) {
+        var n = layer[0], hMin = layer[1], hMax = layer[2], wMax = layer[3], op = layer[4];
+        for (var i = 0; i < n; i++) {
+          var x = rnd() * (W + 40) - 20;
+          var h = hMin + rnd() * (hMax - hMin);
+          var lean = (rnd() - 0.5) * h * 0.55;
+          var w = 1.1 + rnd() * wMax;
+          var hue = 74 + rnd() * 34;
+          var light = 24 + rnd() * 26 + (1 - op) * 14;
+          var d = 'M' + x.toFixed(1) + ',' + H +
+                  ' Q' + (x + lean * 0.3).toFixed(1) + ',' + (H - h * 0.58).toFixed(1) +
+                  ' ' + (x + lean).toFixed(1) + ',' + (H - h).toFixed(1);
+          var p = document.createElementNS(NS, 'path');
+          p.setAttribute('d', d);
+          p.setAttribute('stroke', 'hsl(' + hue.toFixed(0) + ',' + (44 + rnd() * 26).toFixed(0) +
+                         '%,' + light.toFixed(0) + '%)');
+          p.setAttribute('stroke-width', w.toFixed(2));
+          p.setAttribute('stroke-linecap', 'round');
+          p.setAttribute('fill', 'none');
+          p.setAttribute('opacity', op.toFixed(2));
+          svg.appendChild(p);
+        }
+      });
+
+    var sun = document.createElementNS(NS, 'rect');
+    sun.setAttribute('width', W); sun.setAttribute('height', H);
+    sun.setAttribute('fill', 'url(#grassSun)');
+    svg.appendChild(sun);
+  }
+
+  function renderQuota() {
+    var bar = $('quotaBar');
+    bar.classList.toggle('hidden', session.mode !== 'practice');
+    if (session.mode !== 'practice') return;
+    bar.innerHTML = '';
+
+    var info = document.createElement('span');
+    info.className = 'quota-info';
+    if (isUnlimited()) {
+      info.innerHTML = '앱 · 하루 제한 없음';
+    } else {
+      info.innerHTML = PROBLEMS.levels.map(function (lv) {
+        var q = PRACTICE_QUOTA[lv];
+        if (q === Infinity) return PROBLEMS.labels[lv] + ' <b>\u221e</b>';
+        return PROBLEMS.labels[lv] + ' <b>' + practiceLeft(lv) + '</b>/' + q;
+      }).join('<i>\u00b7</i>');
+    }
+    bar.appendChild(info);
   }
 
   // ------------------------------------------------------------- 수식 렌더
@@ -281,8 +459,8 @@
 
     // 정적분은 답이 상수라 입력 안내와 팔레트가 달라진다
     $('answerInput').placeholder = isDef
-      ? '답 입력, 예: pi^2/6 (x 없는 상수)'
-      : '답 입력, 예: x³/3';
+      ? '예:  pi^2/6     (x 없는 상수로 답하세요)'
+      : '예:  x³/3 + C     (적분상수는 생략해도 됩니다)';
     $('palette').classList.toggle('def', isDef);
 
     // 연습장은 문제마다 따로 남는다
@@ -355,7 +533,7 @@
       ensureRecord(session.dateKey, session.level).revealed = true;
       save();
     } else if (store.practice.open[session.level] === p.id) {
-      // 다 끝낸 문제는 놓아준다. '다음 문제'는 새로 꺼낸다.
+      // 다 끝낸 문제는 놓아준다. '다음 문제'는 새로 꺼내고 그때 몫이 깎인다.
       delete store.practice.open[session.level];
       save();
     }
@@ -676,6 +854,14 @@
           c.textContent = '✓';
           b.appendChild(c);
         }
+      } else {
+        var left = practiceLeft(lv);
+        if (left !== Infinity) {
+          var n = document.createElement('span');
+          n.className = 'left' + (left === 0 ? ' out' : '');
+          n.textContent = left === 0 ? '\u00d7' : String(left);
+          b.appendChild(n);
+        }
       }
       b.onclick = function () {
         session.level = lv;
@@ -804,6 +990,8 @@
     if (view === 'daily') {
       session.mode = 'daily';
       session.dateKey = TODAY_KEY;
+      showLock(null);
+      renderQuota();
       loadProblem(problemForDay(session.level, dayNumberOf(new Date())));
     } else if (view === 'practice') {
       startPractice(session.level, session.problem && session.problem.id);

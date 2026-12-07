@@ -5,12 +5,6 @@
   var STORE_KEY = 'dailyIntegral.local.v1';
   var $ = function (id) { return document.getElementById(id); };
 
-  // 안드로이드 앱(APK)은 내가 직접 깔아서 쓰는 것이라 관리자 키를 묻지 않는다.
-  // 웹은 주소만 알면 누구나 들어오므로 잠금을 그대로 둔다.
-  var IS_APP = location.hostname === 'appassets.androidplatform.net';
-
-  function isAdmin() { return IS_APP || store.admin; }
-
   // 터치 기기(휴대폰·태블릿)에서는 입력칸에 자동 포커스를 주지 않는다.
   // 포커스를 주면 문제를 열자마자 화면 절반을 가리며 키보드가 올라온다.
   function isTouch() {
@@ -30,7 +24,6 @@
       practice: { solved: 0, attempts: 0, open: {} },
       // penOnly 가 null 이면 '자동' — 터치가 되는 기기에서만 켠다
       pad: { penOnly: null, color: 0, width: 1 },
-      admin: false
     };
   }
 
@@ -122,21 +115,6 @@
     return p;
   }
 
-  // ------------------------------------------------------------- 관리자 키
-
-  // 관리자 키의 해시(FNV-1a). 소스에 키를 그대로 적어두지 않으려는 것뿐이고,
-  // 브라우저 콘솔로 store 를 고치면 뚫린다 — 접근 통제가 아니라 아카이브 잠금용 장치다.
-  var ADMIN_HASH = '4cde032d';
-
-  function fnv1a(str) {
-    var h = 0x811c9dc5;
-    for (var i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
-    }
-    return h.toString(16);
-  }
-
   // 문제 id 로 찾아보기 (연습하다 만 문제를 다시 꺼낼 때 쓴다)
   var problemById = null;
 
@@ -168,34 +146,6 @@
     }
     loadProblem(p);
     renderLevels();
-  }
-
-  function askAdminKey() {
-    var v = window.prompt('관리자 키를 입력하면 아카이브 잠금이 풀립니다.');
-    if (v === null) return;
-    if (fnv1a(v.trim()) !== ADMIN_HASH) {
-      window.alert('관리자 키가 맞지 않습니다.');
-      return;
-    }
-    store.admin = true;
-    save();
-    renderArchive();
-    renderAdminBtn();
-    showFeedback('ok', '관리자 모드입니다. 지난 날짜도 열 수 있습니다.');
-  }
-
-  // 관리자 키는 맨 아래 한 자리에만 둔다. 앱에서는 아예 안 쓰므로 감춘다.
-  function renderAdminBtn() {
-    var b = $('adminBtn');
-    b.classList.toggle('hidden', IS_APP);
-    b.textContent = store.admin ? '관리자 잠그기' : '관리자 키';
-  }
-
-  function lockAdmin() {
-    store.admin = false;
-    save();
-    renderArchive();
-    renderAdminBtn();
   }
 
   // ------------------------------------------------------------- 수식 렌더
@@ -748,36 +698,29 @@
       var day = store.days[k] || {};
       var solvedCount = PROBLEMS.levels.filter(function (lv) { return day[lv] && day[lv].solved; }).length;
 
-      var shut = !isAdmin() && k !== TODAY_KEY;
-
       var el = document.createElement('button');
       el.className = 'day' + (k === TODAY_KEY ? ' today' : '') +
-        (solvedCount ? ' done' : '') + (shut ? ' locked' : '');
+        (solvedCount ? ' done' : '');
       el.innerHTML = '<div class="d">' + d.getDate() + '</div>' +
         '<div class="m">' + (d.getMonth() + 1) + '월</div>' +
-        '<div class="marks">' + (shut ? '\u00b7\u00b7\u00b7\u00b7' :
+        '<div class="marks">' +
           PROBLEMS.levels.map(function (lv) {
             return (day[lv] && day[lv].solved) ? '\u25cf' : '\u25cb';
-          }).join('')) + '</div>';
-      if (shut) el.title = '관리자 키가 있어야 열 수 있습니다';
+          }).join('') + '</div>';
 
-      (function (key, closed) {
+      (function (key) {
         function open() {
           session.mode = (key === TODAY_KEY) ? 'daily' : 'archive';
           session.dateKey = key;
           switchView('daily', true);
           loadProblem(problemForDay(session.level, dayNumberOf(dateFromKey(key))));
         }
-        // 잠긴 날짜는 여기서 키를 묻지 않는다. 키는 맨 아래 버튼에서만 넣는다.
-        el.onclick = closed ? function () { showToast('권한이 없습니다.'); } : open;
-      })(k, shut);
+        el.onclick = open;
+      })(k);
       grid.appendChild(el);
     }
 
-    $('archiveNote').textContent = IS_APP
-      ? '지난 날짜도 모두 열 수 있습니다'
-      : (store.admin ? '관리자 모드 · 지난 날짜도 열 수 있습니다'
-                     : '지난 날짜는 관리자 키가 있어야 열립니다');
+    $('archiveNote').textContent = '지난 날짜도 모두 열 수 있습니다';
   }
 
   // ------------------------------------------------------------- 통계
@@ -1522,11 +1465,6 @@
     };
 
     $('backBtn').onclick = function () { switchView('hub'); };
-
-    renderAdminBtn();
-    $('adminBtn').onclick = function () {
-      if (store.admin) lockAdmin(); else askAdminKey();
-    };
 
     $('submitBtn').onclick = check;
     padInit();

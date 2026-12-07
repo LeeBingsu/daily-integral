@@ -391,26 +391,12 @@ body:not([data-view="hub"]) .backwrap { display: flex; }
 .day.done .d { color: var(--ok); }
 
 /* 관리자 키가 없으면 지난 날짜는 잠긴다 */
-.day.locked { background: var(--panel-2); box-shadow: none; border-style: dashed; }
-.day.locked .d, .day.locked .m { color: var(--ink-3); }
-.day.locked .marks { color: var(--ink-3); opacity: .5; }
-.day.locked:hover { border-color: var(--line); transform: none; }
 
 .muted { color: var(--ink-3); font-size: 13px; }
 .hidden { display: none !important; }
 
 footer { text-align: center; color: var(--ink-3); font-size: 12px; letter-spacing: 0; padding-top: 12px; }
 footer b { font-family: var(--serif); }
-/* 관리자 키는 평소에 눈에 띌 필요가 없어 맨 아래에 작게 둔다 */
-footer .keylink {
-  display: block; margin: 10px auto 0; padding: 4px 8px;
-  font: inherit; font-size: 10.5px; letter-spacing: 0;
-  background: none; border: 0; cursor: pointer;
-  color: var(--ink-3); opacity: .55;
-  transition: opacity .15s, color .15s;
-}
-footer .keylink:hover, footer .keylink:focus-visible { opacity: 1; color: var(--accent); }
-
 @media (max-width: 620px) {
   header.top { gap: 7px; }
   .brand { gap: 8px; }
@@ -541,7 +527,7 @@ body.pad-open { overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .orb .ball, .btn, .day, .icon-btn, .levels button, .palette button, .orb-back { transition: none; }
   .hub-ring, .orb .spin { transition: none; }
-  .tool, .toast, footer .keylink { transition: none; }
+  .tool, .toast { transition: none; }
 }
 
 /* 헤더 알약 안의 선 아이콘 — 한 세트, 한 굵기 */
